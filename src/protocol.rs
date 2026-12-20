@@ -11,6 +11,10 @@ pub enum Event {
     Key(u32, bool),
     Scroll(f32, f32),
     Wheel(i32, i32),
+    /// Server left the client: release everything that is held.
+    Leave,
+    /// Sent every second in both directions, silence means the peer is gone.
+    Ping,
 }
 
 impl Event {
@@ -21,6 +25,8 @@ impl Event {
             Event::Key(c, p) => (3, c, p.into()),
             Event::Scroll(x, y) => (4, x.to_bits(), y.to_bits()),
             Event::Wheel(x, y) => (5, x as u32, y as u32),
+            Event::Leave => (6, 0, 0),
+            Event::Ping => (7, 0, 0),
         };
         let mut out = [tag; LEN];
         out[1..5].copy_from_slice(&a.to_be_bytes());
@@ -38,6 +44,8 @@ impl Event {
             3 => Event::Key(a, b != 0),
             4 => Event::Scroll(f32::from_bits(a), f32::from_bits(b)),
             5 => Event::Wheel(a as i32, b as i32),
+            6 => Event::Leave,
+            7 => Event::Ping,
             _ => return None,
         })
     }
@@ -55,6 +63,8 @@ mod tests {
             Event::Key(30, false),
             Event::Scroll(-1.5, 0.0),
             Event::Wheel(-120, 120),
+            Event::Leave,
+            Event::Ping,
         ] {
             assert_eq!(Event::decode(e.encode()), Some(e));
         }

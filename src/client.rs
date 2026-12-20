@@ -1,30 +1,68 @@
-//! The controlled machine. Step 1a: dry run, events are printed, not injected.
+//! The controlled machine: receives events from the server and types them.
 
-use tokio::{io::AsyncReadExt, net::TcpStream};
+use std::time::Duration;
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::mpsc,
+    time::{interval, timeout},
+};
 use tokio_rustls::rustls::pki_types::ServerName;
 
 use crate::{
     Result,
+    inject::Injector,
     protocol::{self, Event},
     tls,
 };
+
+/// The server pings every second. Silence for this long means it is gone.
+const SILENCE: Duration = Duration::from_secs(3);
 
 pub async fn run(id: &tls::Identity, peer: &str, addr: &str) -> Result {
     let tcp = TcpStream::connect(addr).await?;
     tcp.set_nodelay(true)?;
     // The name is irrelevant, the certificate is checked by fingerprint.
     let name = ServerName::try_from("bifrost")?;
-    let mut stream = tls::connector(id, peer)?.connect(name, tcp).await?;
+    let stream = tls::connector(id, peer)?.connect(name, tcp).await?;
     // In TLS 1.3 the server checks our certificate after this point, so it may still reject us.
-    println!("server {addr} verified, waiting for events (dry run)");
+    println!("server {addr} verified, asking for permission to inject input");
+    let mut injector = Injector::connect().await?;
+    println!("ready, waiting for the server to take over the mouse");
 
-    let mut message = [0; protocol::LEN];
-    loop {
-        stream.read_exact(&mut message).await?;
-        match Event::decode(message).ok_or("unknown message from server")? {
-            // Do not print key codes: a password could end up in a log.
-            Event::Key(_, pressed) => println!("key pressed={pressed}"),
-            event => println!("{event:?}"),
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    // Own task because `read_exact` must not be cancelled half way through a message.
+    let (tx, mut rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let mut message = [0; protocol::LEN];
+        loop {
+            let result = match timeout(SILENCE, reader.read_exact(&mut message)).await {
+                Err(_) => Err("server went silent".into()),
+                Ok(Err(e)) => Err(e.to_string()),
+                Ok(Ok(_)) => Event::decode(message).ok_or_else(|| "unknown message".to_string()),
+            };
+            let failed = result.is_err();
+            if tx.send(result).await.is_err() || failed {
+                break;
+            }
+        }
+    });
+
+    let mut ping = interval(Duration::from_secs(1));
+    let result: Result = async {
+        loop {
+            tokio::select! {
+                message = rx.recv() => injector.apply(message.ok_or("reader stopped")??)?,
+                done = injector.pump() => done?,
+                _ = ping.tick() => {
+                    writer.write_all(&Event::Ping.encode()).await?;
+                    writer.flush().await?;
+                }
+            }
         }
     }
+    .await;
+    injector.release_all();
+    result
 }

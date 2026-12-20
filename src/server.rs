@@ -13,13 +13,20 @@ use reis::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
-    time::{Instant, sleep_until, timeout},
+    time::{Instant, interval, sleep_until, timeout},
 };
 
-use crate::{Result, bind_all, protocol::Event, tls};
+use crate::{
+    Result, bind_all,
+    protocol::{self, Event},
+    tls,
+};
 
-const KEY_ESC: u32 = 1;
-// ponytail: temporary safety net until the 1b hotkey and heartbeat exist.
+/// Scroll Lock: gives mouse and keyboard back to this machine.
+const KEY_RELEASE: u32 = 70;
+/// Clients ping every second. Silence for this long means the client is gone.
+const SILENCE: Duration = Duration::from_secs(3);
+// ponytail: safety net while the hotkey is new, raise or drop once it has proven itself.
 const MAX_CAPTURE: Duration = Duration::from_secs(30);
 
 pub async fn run(id: &tls::Identity, peer: &str, listen: &str) -> Result {
@@ -79,11 +86,13 @@ async fn forward(stream: impl AsyncRead + AsyncWrite) -> Result {
     let (connection, mut events) = context
         .handshake_tokio("bifrost", ei::handshake::ContextType::Receiver)
         .await?;
-    println!("push the mouse to the right edge; Esc returns (30 s at most)");
+    println!("push the mouse to the right edge; Scroll Lock returns (30 s at most)");
 
     let mut deadline: Option<Instant> = None;
     let (mut activation, mut cursor) = (None, None);
-    let mut nothing = [0u8; 1];
+    let mut last_heard = Instant::now();
+    let mut ping = interval(Duration::from_secs(1));
+    let mut buf = [0u8; protocol::LEN];
     loop {
         let release = tokio::select! {
             event = events.next() => {
@@ -101,16 +110,13 @@ async fn forward(stream: impl AsyncRead + AsyncWrite) -> Result {
                     _ => continue,
                 };
                 deadline.get_or_insert_with(|| Instant::now() + MAX_CAPTURE);
-                if event == Event::Key(KEY_ESC, true) {
-                    true
-                } else {
-                    // A stalled client must not keep our input captured.
-                    timeout(Duration::from_secs(1), async {
-                        to_client.write_all(&event.encode()).await?;
-                        to_client.flush().await
-                    })
-                    .await??;
-                    false
+                match event {
+                    // The hotkey itself stays on this machine.
+                    Event::Key(KEY_RELEASE, _) => event == Event::Key(KEY_RELEASE, true),
+                    _ => {
+                        send(&mut to_client, event).await?;
+                        false
+                    }
                 }
             }
             signal = activated.next() => {
@@ -120,11 +126,26 @@ async fn forward(stream: impl AsyncRead + AsyncWrite) -> Result {
                 deadline = Some(Instant::now() + MAX_CAPTURE);
                 false
             }
-            // The client never sends anything: any result here means it is gone.
-            _ = from_client.read(&mut nothing) => break,
+            // The client only sends pings: any bytes are a sign of life, none means it is gone.
+            n = from_client.read(&mut buf) => {
+                if n? == 0 {
+                    break;
+                }
+                last_heard = Instant::now();
+                false
+            }
+            _ = ping.tick() => {
+                if last_heard.elapsed() > SILENCE {
+                    return Err("client went silent".into());
+                }
+                send(&mut to_client, Event::Ping).await?;
+                false
+            }
             _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => true,
         };
         if release {
+            // Tell the client first, so it lets go of held keys and buttons.
+            send(&mut to_client, Event::Leave).await?;
             // Put the cursor a bit inside the edge so it does not re-trigger at once.
             let position = cursor.map(|(x, y)| (f64::from(x) - 10.0, f64::from(y)));
             let options = ReleaseOptions::default()
@@ -135,5 +156,15 @@ async fn forward(stream: impl AsyncRead + AsyncWrite) -> Result {
         }
     }
     session.close().await?;
+    Ok(())
+}
+
+/// A stalled client must not keep our input captured, hence the timeout.
+async fn send(to_client: &mut (impl AsyncWrite + Unpin), event: Event) -> Result {
+    timeout(Duration::from_secs(1), async {
+        to_client.write_all(&event.encode()).await?;
+        to_client.flush().await
+    })
+    .await??;
     Ok(())
 }

@@ -4,7 +4,7 @@ Move beyond boundaries. Control all devices.
 ![Bifröst](hero.png)
 
 Eine Maus und Tastatur für mehrere Rechner (wie Synergy).
-**Stand: Schritt 1a** – der Client gibt empfangene Events nur aus, er steuert noch nichts.
+**Stand: Schritt 1b** – Linux (Wayland) steuert Linux. Ein Client gleichzeitig, Rand fest rechts.
 
 ## Voraussetzungen
 
@@ -17,7 +17,7 @@ Eine Maus und Tastatur für mehrere Rechner (wie Synergy).
 ```sh
 git clone git@github.com:comcy/bifrost.git && cd bifrost
 cargo build --release          # Binary: target/release/bifrost
-cargo test                     # 2 Tests
+cargo test                     # 3 Tests
 ```
 
 ## Zwei Rechner verbinden
@@ -36,18 +36,16 @@ bifrost server <client-fingerprint>
 bifrost client 192.168.1.10:24800 <server-fingerprint>
 ```
 
-Am Server den KDE-Dialog bestätigen, dann Maus an den **rechten Bildschirmrand** schieben:
-Maus und Tastatur gehören nun dem Client-Terminal (Ausgabe dort).
-`Esc` gibt sie zurück, spätestens nach 30 s passiert das automatisch.
-
-Auf **einem** Rechner testen: beide Befehle mit `127.0.0.1:24800` und dem eigenen Fingerprint starten.
+Beide Seiten zeigen einen KDE-Dialog (Server: Eingaben abfangen, Client: Eingaben senden), bestätigen.
+Dann Maus an den **rechten Bildschirmrand** des Servers schieben: Maus und Tastatur steuern nun den Client.
+**`Scroll Lock`** gibt sie zurück, spätestens nach 30 s passiert das automatisch.
+Bricht die Verbindung ab, lässt der Client alle gedrückten Tasten los.
 
 | Befehl | Zweck |
 |---|---|
 | `bifrost id` | Fingerprint dieses Rechners |
 | `bifrost server <client-fp> [listen]` | Server, Standard `0.0.0.0:24800` |
-| `bifrost client <host:port> <server-fp>` | Client (Dry-Run) |
-| `bifrost inject` | Selbsttest: Zeiger im Quadrat + Shift |
+| `bifrost client <host:port> <server-fp>` | Client, tippt die Eingaben des Servers |
 
 ## Dateien und Sicherheit
 
@@ -63,8 +61,9 @@ cargo fmt && cargo clippy --all-targets && cargo test
 
 | Datei | Inhalt |
 |---|---|
-| `src/main.rs` | CLI, `inject`-Selbsttest |
+| `src/main.rs` | CLI |
 | `src/server.rs` | Eingaben abfangen (InputCapture-Portal + libei) und senden |
-| `src/client.rs` | empfangen (Dry-Run) |
+| `src/client.rs` | empfangen, Heartbeat |
+| `src/inject.rs` | Eingaben einspielen (RemoteDesktop-Portal + libei), gedrückte Tasten merken |
 | `src/tls.rs` | Identität, Fingerprint-Pinning |
 | `src/protocol.rs` | Wire-Format (9 Bytes je Event) |
