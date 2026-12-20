@@ -2,8 +2,11 @@
 
 use std::{os::unix::net::UnixStream, time::Duration};
 
-use ashpd::desktop::input_capture::{
-    Barrier, BarrierID, Capabilities, CreateSessionOptions, InputCapture, ReleaseOptions,
+use ashpd::desktop::{
+    Session,
+    input_capture::{
+        Barrier, BarrierID, Capabilities, CreateSessionOptions, InputCapture, ReleaseOptions,
+    },
 };
 use futures_util::StreamExt;
 use reis::{
@@ -55,15 +58,28 @@ pub async fn run(id: &tls::Identity, peer: &str, listen: &str) -> Result {
 }
 
 async fn forward(stream: impl AsyncRead + AsyncWrite) -> Result {
-    let (mut from_client, mut to_client) = tokio::io::split(stream);
-
     let portal = InputCapture::new().await?;
     let options = CreateSessionOptions::default()
         .set_capabilities(Capabilities::KEYBOARD | Capabilities::POINTER);
     let (session, _) = portal.create_session(None, options).await?;
-    let fd = portal.connect_to_eis(&session, Default::default()).await?;
+    let result = capture(&portal, &session, stream).await;
+    // Whatever happened above: a session left behind keeps mouse and keyboard captured
+    // with nobody reading them. Errors here are ignored, there is nothing left to try.
+    let _ = portal.release(&session, Default::default()).await;
+    let _ = portal.disable(&session, Default::default()).await;
+    let _ = session.close().await;
+    result
+}
+
+async fn capture(
+    portal: &InputCapture,
+    session: &Session<InputCapture>,
+    stream: impl AsyncRead + AsyncWrite,
+) -> Result {
+    let (mut from_client, mut to_client) = tokio::io::split(stream);
+    let fd = portal.connect_to_eis(session, Default::default()).await?;
     let zones = portal
-        .zones(&session, Default::default())
+        .zones(session, Default::default())
         .await?
         .response()?;
     let barriers: Vec<Barrier> = zones
@@ -78,11 +94,11 @@ async fn forward(stream: impl AsyncRead + AsyncWrite) -> Result {
         .collect();
     // Edges between two monitors are rejected by the compositor, that is expected.
     portal
-        .set_pointer_barriers(&session, &barriers, zones.zone_set(), Default::default())
+        .set_pointer_barriers(session, &barriers, zones.zone_set(), Default::default())
         .await?
         .response()?;
     let mut activated = portal.receive_activated().await?;
-    portal.enable(&session, Default::default()).await?;
+    portal.enable(session, Default::default()).await?;
 
     let context = ei::Context::new(UnixStream::from(fd))?;
     let (connection, mut events) = context
@@ -155,11 +171,10 @@ async fn forward(stream: impl AsyncRead + AsyncWrite) -> Result {
             let options = ReleaseOptions::default()
                 .set_activation_id(activation)
                 .set_cursor_position(position);
-            portal.release(&session, options).await?;
+            portal.release(session, options).await?;
             deadline = None;
         }
     }
-    session.close().await?;
     Ok(())
 }
 
