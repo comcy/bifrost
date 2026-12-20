@@ -1,0 +1,139 @@
+//! The machine with mouse and keyboard: captures input and sends it to one client.
+
+use std::{os::unix::net::UnixStream, time::Duration};
+
+use ashpd::desktop::input_capture::{
+    Barrier, BarrierID, Capabilities, CreateSessionOptions, InputCapture, ReleaseOptions,
+};
+use futures_util::StreamExt;
+use reis::{
+    ei::{self, button::ButtonState, keyboard::KeyState},
+    event::EiEvent,
+};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+    time::{Instant, sleep_until, timeout},
+};
+
+use crate::{Result, bind_all, protocol::Event, tls};
+
+const KEY_ESC: u32 = 1;
+// ponytail: temporary safety net until the 1b hotkey and heartbeat exist.
+const MAX_CAPTURE: Duration = Duration::from_secs(30);
+
+pub async fn run(id: &tls::Identity, peer: &str, listen: &str) -> Result {
+    let acceptor = tls::acceptor(id, peer)?;
+    let listener = TcpListener::bind(listen).await?;
+    println!("listening on {listen}");
+    // ponytail: one client at a time, more clients need the screen layout from M2.
+    loop {
+        let (tcp, addr) = listener.accept().await?;
+        tcp.set_nodelay(true)?;
+        // Nothing is captured before the peer has proven its identity.
+        match timeout(Duration::from_secs(5), acceptor.accept(tcp)).await {
+            Ok(Ok(stream)) => {
+                println!("{addr} connected");
+                if let Err(e) = forward(stream).await {
+                    println!("{addr}: {e}");
+                }
+                println!("{addr} disconnected, input is local again");
+            }
+            Ok(Err(e)) => println!("{addr} rejected: {e}"),
+            Err(_) => println!("{addr} rejected: handshake timeout"),
+        }
+    }
+}
+
+async fn forward(stream: impl AsyncRead + AsyncWrite) -> Result {
+    let (mut from_client, mut to_client) = tokio::io::split(stream);
+
+    let portal = InputCapture::new().await?;
+    let options = CreateSessionOptions::default()
+        .set_capabilities(Capabilities::KEYBOARD | Capabilities::POINTER);
+    let (session, _) = portal.create_session(None, options).await?;
+    let fd = portal.connect_to_eis(&session, Default::default()).await?;
+    let zones = portal
+        .zones(&session, Default::default())
+        .await?
+        .response()?;
+    let barriers: Vec<Barrier> = zones
+        .regions()
+        .iter()
+        .zip(1..)
+        .map(|(r, id)| {
+            let (x, y) = (r.x_offset() + r.width() as i32, r.y_offset());
+            let id = BarrierID::new(id).expect("ids start at 1");
+            Barrier::new(id, (x, y, x, y + r.height() as i32 - 1))
+        })
+        .collect();
+    // Edges between two monitors are rejected by the compositor, that is expected.
+    portal
+        .set_pointer_barriers(&session, &barriers, zones.zone_set(), Default::default())
+        .await?
+        .response()?;
+    let mut activated = portal.receive_activated().await?;
+    portal.enable(&session, Default::default()).await?;
+
+    let context = ei::Context::new(UnixStream::from(fd))?;
+    let (connection, mut events) = context
+        .handshake_tokio("bifrost", ei::handshake::ContextType::Receiver)
+        .await?;
+    println!("push the mouse to the right edge; Esc returns (30 s at most)");
+
+    let mut deadline: Option<Instant> = None;
+    let (mut activation, mut cursor) = (None, None);
+    let mut nothing = [0u8; 1];
+    loop {
+        let release = tokio::select! {
+            event = events.next() => {
+                let event = match event.ok_or("compositor closed the capture")?? {
+                    EiEvent::SeatAdded(e) => {
+                        bind_all(&e.seat);
+                        connection.flush()?;
+                        continue;
+                    }
+                    EiEvent::PointerMotion(e) => Event::Motion(e.dx, e.dy),
+                    EiEvent::Button(e) => Event::Button(e.button, e.state == ButtonState::Press),
+                    EiEvent::KeyboardKey(e) => Event::Key(e.key, e.state == KeyState::Press),
+                    EiEvent::ScrollDelta(e) => Event::Scroll(e.dx, e.dy),
+                    EiEvent::ScrollDiscrete(e) => Event::Wheel(e.discrete_dx, e.discrete_dy),
+                    _ => continue,
+                };
+                deadline.get_or_insert_with(|| Instant::now() + MAX_CAPTURE);
+                if event == Event::Key(KEY_ESC, true) {
+                    true
+                } else {
+                    // A stalled client must not keep our input captured.
+                    timeout(Duration::from_secs(1), async {
+                        to_client.write_all(&event.encode()).await?;
+                        to_client.flush().await
+                    })
+                    .await??;
+                    false
+                }
+            }
+            signal = activated.next() => {
+                let signal = signal.ok_or("portal closed")?;
+                activation = signal.activation_id();
+                cursor = signal.cursor_position();
+                deadline = Some(Instant::now() + MAX_CAPTURE);
+                false
+            }
+            // The client never sends anything: any result here means it is gone.
+            _ = from_client.read(&mut nothing) => break,
+            _ = sleep_until(deadline.unwrap_or_else(Instant::now)), if deadline.is_some() => true,
+        };
+        if release {
+            // Put the cursor a bit inside the edge so it does not re-trigger at once.
+            let position = cursor.map(|(x, y)| (f64::from(x) - 10.0, f64::from(y)));
+            let options = ReleaseOptions::default()
+                .set_activation_id(activation)
+                .set_cursor_position(position);
+            portal.release(&session, options).await?;
+            deadline = None;
+        }
+    }
+    session.close().await?;
+    Ok(())
+}

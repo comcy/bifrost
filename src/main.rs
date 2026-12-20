@@ -1,11 +1,13 @@
-//! M0 spike: prove that input can be captured and injected on Wayland via the XDG portals.
+//! Bifröst: share one mouse and keyboard between machines.
+
+mod client;
+mod protocol;
+mod server;
+mod tls;
 
 use std::{os::unix::net::UnixStream, time::Duration};
 
-use ashpd::desktop::{
-    input_capture::{Barrier, BarrierID, Capabilities, CreateSessionOptions, InputCapture},
-    remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions},
-};
+use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOptions};
 use futures_util::StreamExt;
 use reis::{
     ei,
@@ -14,19 +16,27 @@ use reis::{
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const KEY_ESC: u32 = 1;
 const KEY_LEFTSHIFT: u32 = 42;
+const USAGE: &str = "usage:
+  bifrost id                                      show this machine's fingerprint
+  bifrost server <client-fingerprint> [listen]    default listen: 0.0.0.0:24800
+  bifrost client <host:port> <server-fingerprint>
+  bifrost inject                                  injection self-test";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result {
-    match std::env::args().nth(1).as_deref() {
-        // Hard time limit: capture grabs keyboard and mouse, exiting always gives them back.
-        Some("capture") => tokio::time::timeout(Duration::from_secs(30), capture())
-            .await
-            .unwrap_or(Ok(())),
-        Some("inject") => tokio::time::timeout(Duration::from_secs(60), inject()).await?,
-        _ => Err("usage: bifrost capture|inject".into()),
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let identity = || tls::Identity::load_or_create(&tls::Identity::config_dir()?);
+    match args[..] {
+        ["id"] => println!("{}", identity()?.fingerprint()),
+        ["server", peer] => server::run(&identity()?, peer, "0.0.0.0:24800").await?,
+        ["server", peer, listen] => server::run(&identity()?, peer, listen).await?,
+        ["client", addr, peer] => client::run(&identity()?, peer, addr).await?,
+        ["inject"] => tokio::time::timeout(Duration::from_secs(60), inject()).await??,
+        _ => return Err(USAGE.into()),
     }
+    Ok(())
 }
 
 fn bind_all(seat: &reis::event::Seat) {
@@ -36,62 +46,6 @@ fn bind_all(seat: &reis::event::Seat) {
             | DeviceCapability::Button
             | DeviceCapability::Scroll,
     );
-}
-
-/// Push the mouse against the right screen edge, then events get printed here.
-async fn capture() -> Result {
-    let portal = InputCapture::new().await?;
-    let options = CreateSessionOptions::default()
-        .set_capabilities(Capabilities::KEYBOARD | Capabilities::POINTER);
-    let (session, _) = portal.create_session(None, options).await?;
-    let fd = portal.connect_to_eis(&session, Default::default()).await?;
-
-    let zones = portal
-        .zones(&session, Default::default())
-        .await?
-        .response()?;
-    let barriers: Vec<Barrier> = zones
-        .regions()
-        .iter()
-        .zip(1..)
-        .map(|(r, id)| {
-            let (x, y) = (r.x_offset() + r.width() as i32, r.y_offset());
-            let id = BarrierID::new(id).expect("ids start at 1");
-            Barrier::new(id, (x, y, x, y + r.height() as i32 - 1))
-        })
-        .collect();
-    let response = portal
-        .set_pointer_barriers(&session, &barriers, zones.zone_set(), Default::default())
-        .await?
-        .response()?;
-    // Edges between two monitors are rejected, that is expected.
-    println!("zones: {:?}", zones.regions());
-    println!("rejected barriers: {:?}", response.failed_barriers());
-    portal.enable(&session, Default::default()).await?;
-
-    let context = ei::Context::new(UnixStream::from(fd))?;
-    let (connection, mut events) = context
-        .handshake_tokio("bifrost", ei::handshake::ContextType::Receiver)
-        .await?;
-    println!("Ready. Push mouse to the right edge. Esc or 30 s ends.");
-
-    while let Some(event) = events.next().await {
-        match event? {
-            EiEvent::SeatAdded(e) => {
-                bind_all(&e.seat);
-                connection.flush()?;
-            }
-            EiEvent::PointerMotion(e) => println!("motion {} {}", e.dx, e.dy),
-            EiEvent::Button(e) => println!("button {} {:?}", e.button, e.state),
-            EiEvent::ScrollDelta(e) => println!("scroll {} {}", e.dx, e.dy),
-            EiEvent::ScrollDiscrete(e) => println!("wheel {} {}", e.discrete_dx, e.discrete_dy),
-            // Do not print which keys were typed: a password could end up in a log.
-            EiEvent::KeyboardKey(e) if e.key == KEY_ESC => break,
-            EiEvent::KeyboardKey(e) => println!("key {:?}", e.state),
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 /// Moves the pointer in a square and taps Left Shift (types nothing).

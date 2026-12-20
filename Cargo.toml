@@ -5,6 +5,9 @@ edition = "2024"
 
 [dependencies]
 ashpd = { version = "0.14", features = ["input_capture", "remote_desktop", "screencast", "tokio"] }
+aws-lc-rs = "1.20.0"
 futures-util = "0.3.34"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto"] }
 reis = { version = "0.7", features = ["tokio"] }
-tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1.54.2", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = "0.26"
