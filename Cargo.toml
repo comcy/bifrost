@@ -1,0 +1,10 @@
+[package]
+name = "bifrost"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+ashpd = { version = "0.14", features = ["input_capture", "remote_desktop", "screencast", "tokio"] }
+futures-util = "0.3.34"
+reis = { version = "0.7", features = ["tokio"] }
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "time"] }
