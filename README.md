@@ -37,8 +37,9 @@ bifrost client 192.168.1.10:24800 <server-fingerprint>
 ```
 
 Beide Seiten zeigen einen KDE-Dialog (Server: Eingaben abfangen, Client: Eingaben senden), bestätigen.
-Dann Maus an den **rechten Bildschirmrand** des Servers schieben: Maus und Tastatur steuern nun den Client.
-**`Scroll Lock`** gibt sie zurück, spätestens nach 30 s passiert das automatisch.
+Dann Maus an den **rechten Bildschirmrand** des Servers schieben: Maus und Tastatur steuern nun den Client,
+der Zeiger erscheint am linken Rand auf gleicher Höhe.
+Zurück: Zeiger am Client **nach links aus dem Bildschirm schieben**, oder **`Scroll Lock`**. Spätestens nach 30 s passiert es automatisch.
 Bricht die Verbindung ab, lässt der Client alle gedrückten Tasten los.
 
 | Befehl | Zweck |
@@ -66,4 +67,5 @@ cargo fmt && cargo clippy --all-targets && cargo test
 | `src/client.rs` | empfangen, Heartbeat |
 | `src/inject.rs` | Eingaben einspielen (RemoteDesktop-Portal + libei), gedrückte Tasten merken |
 | `src/tls.rs` | Identität, Fingerprint-Pinning |
+| `src/screen.rs` | Bildschirmgröße, Zeiger-Verfolgung für den Rückweg |
 | `src/protocol.rs` | Wire-Format (9 Bytes je Event) |

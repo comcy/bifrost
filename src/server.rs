@@ -22,6 +22,7 @@ use tokio::{
 use crate::{
     Result, bind_all,
     protocol::{self, Event},
+    screen::Bounds,
     tls,
 };
 
@@ -82,6 +83,13 @@ async fn capture(
         .zones(session, Default::default())
         .await?
         .response()?;
+    let bounds = Bounds::union(
+        zones
+            .regions()
+            .iter()
+            .map(|r| (r.x_offset(), r.y_offset(), r.width(), r.height())),
+    )
+    .ok_or("compositor reported no screen")?;
     let barriers: Vec<Barrier> = zones
         .regions()
         .iter()
@@ -111,7 +119,10 @@ async fn capture(
     let mut last_heard = Instant::now();
     let mut limit = STARTUP;
     let mut ping = interval(Duration::from_secs(1));
-    let mut buf = [0u8; protocol::LEN];
+    let mut buf = [0u8; 64];
+    // Messages from the client may arrive in pieces.
+    let mut inbox: Vec<u8> = Vec::new();
+    let mut back: Option<f32> = None;
     loop {
         let release = tokio::select! {
             event = events.next() => {
@@ -143,16 +154,28 @@ async fn capture(
                 activation = signal.activation_id();
                 cursor = signal.cursor_position();
                 deadline = Some(Instant::now() + MAX_CAPTURE);
+                let ratio = cursor.map_or(0.5, |(_, y)| bounds.ratio_y(y));
+                send(&mut to_client, Event::Enter(ratio)).await?;
                 false
             }
-            // The client only sends pings: any bytes are a sign of life, none means it is gone.
+            // Any bytes from the client are a sign of life, none means it is gone.
             n = from_client.read(&mut buf) => {
-                if n? == 0 {
+                let n = n?;
+                if n == 0 {
                     break;
                 }
                 last_heard = Instant::now();
                 limit = SILENCE;
-                false
+                inbox.extend_from_slice(&buf[..n]);
+                while inbox.len() >= protocol::LEN {
+                    let message: Vec<u8> = inbox.drain(..protocol::LEN).collect();
+                    match Event::decode(message.try_into().expect("exact length")) {
+                        Some(Event::Ping) => {}
+                        Some(Event::Return(ratio)) => back = Some(ratio),
+                        _ => return Err("unexpected message from client".into()),
+                    }
+                }
+                back.is_some()
             }
             _ = ping.tick() => {
                 if last_heard.elapsed() > limit {
@@ -167,7 +190,11 @@ async fn capture(
             // Tell the client first, so it lets go of held keys and buttons.
             send(&mut to_client, Event::Leave).await?;
             // Put the cursor a bit inside the edge so it does not re-trigger at once.
-            let position = cursor.map(|(x, y)| (f64::from(x) - 10.0, f64::from(y)));
+            let position = cursor.map(|(x, y)| {
+                let y = back.take().map_or(y, |ratio| bounds.y_at(ratio));
+                (f64::from(x) - 10.0, f64::from(y))
+            });
+            back = None;
             let options = ReleaseOptions::default()
                 .set_activation_id(activation)
                 .set_cursor_position(position);

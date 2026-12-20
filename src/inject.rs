@@ -6,11 +6,15 @@ use ashpd::desktop::remote_desktop::{DeviceType, RemoteDesktop, SelectDevicesOpt
 use futures_util::StreamExt;
 use reis::{
     ei::{self, button::ButtonState, keyboard::KeyState},
-    event::{Connection, Device, EiEvent},
+    event::{Connection, Device, DeviceCapability, EiEvent},
     tokio::EiConvertEventStream,
 };
 
-use crate::{Result, bind_all, protocol::Event};
+use crate::{
+    Result,
+    protocol::Event,
+    screen::{Bounds, Tracker},
+};
 
 /// Keys and buttons currently pressed on behalf of the server.
 #[derive(Default)]
@@ -38,6 +42,8 @@ pub struct Injector {
     events: EiConvertEventStream,
     devices: Vec<Device>,
     held: Held,
+    /// Only available if the compositor offers an absolute pointer, which tells us the screen size.
+    tracker: Option<Tracker>,
     sequence: u32,
     start: Instant,
     // Keeps the portal session (and with it the permission) alive.
@@ -65,6 +71,7 @@ impl Injector {
             events,
             devices: Vec::new(),
             held: Held::default(),
+            tracker: None,
             sequence: 0,
             start: Instant::now(),
             _session: session,
@@ -79,12 +86,23 @@ impl Injector {
             .await
             .ok_or("compositor closed the connection")??
         {
-            EiEvent::SeatAdded(e) => bind_all(&e.seat),
+            EiEvent::SeatAdded(e) => e.seat.bind_capabilities(
+                DeviceCapability::Pointer
+                    | DeviceCapability::PointerAbsolute
+                    | DeviceCapability::Keyboard
+                    | DeviceCapability::Button
+                    | DeviceCapability::Scroll,
+            ),
             EiEvent::DeviceResumed(e) => {
                 e.device
                     .device()
                     .start_emulating(self.connection.serial(), self.sequence);
                 self.sequence += 1;
+                if self.tracker.is_none() && e.device.interface::<ei::PointerAbsolute>().is_some() {
+                    let regions = e.device.regions().iter();
+                    let rects = regions.map(|r| (r.x as i32, r.y as i32, r.width, r.height));
+                    self.tracker = Bounds::union(rects).map(Tracker::new);
+                }
                 self.devices.push(e.device);
             }
             EiEvent::DevicePaused(e) => self.devices.retain(|d| *d != e.device),
@@ -96,9 +114,27 @@ impl Injector {
         Ok(())
     }
 
-    pub fn apply(&mut self, event: Event) -> Result {
+    /// Types one event. Returns a message for the server if the pointer left through the left edge.
+    pub fn apply(&mut self, event: Event) -> Result<Option<Event>> {
+        let mut reply = None;
         match event {
-            Event::Motion(x, y) => self.send::<ei::Pointer>(|p| p.motion_relative(x, y)),
+            Event::Motion(x, y) => {
+                reply = self
+                    .tracker
+                    .as_mut()
+                    .and_then(|t| t.moved(x, y))
+                    .map(Event::Return);
+                self.send::<ei::Pointer>(|p| p.motion_relative(x, y));
+            }
+            Event::Enter(ratio) => {
+                if let Some((x, y)) = self.tracker.as_mut().map(|t| t.enter(ratio)) {
+                    self.send::<ei::PointerAbsolute>(|p| p.motion_absolute(x, y));
+                } else {
+                    eprintln!(
+                        "no absolute pointer offered: no way back via the edge, use Scroll Lock"
+                    );
+                }
+            }
             Event::Button(code, pressed) => {
                 Held::set(&mut self.held.buttons, code, pressed);
                 self.send::<ei::Button>(|b| b.button(code, button_state(pressed)));
@@ -109,11 +145,16 @@ impl Injector {
             }
             Event::Scroll(x, y) => self.send::<ei::Scroll>(|s| s.scroll(x, y)),
             Event::Wheel(x, y) => self.send::<ei::Scroll>(|s| s.scroll_discrete(x, y)),
-            Event::Leave => self.release_all(),
-            Event::Ping => {}
+            Event::Leave => {
+                if let Some(t) = self.tracker.as_mut() {
+                    t.leave();
+                }
+                self.release_all();
+            }
+            Event::Ping | Event::Return(_) => {}
         }
         self.connection.flush()?;
-        Ok(())
+        Ok(reply)
     }
 
     /// Lets go of everything the server pressed, so no key stays stuck after it leaves or dies.

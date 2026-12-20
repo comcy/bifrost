@@ -13,6 +13,10 @@ pub enum Event {
     Wheel(i32, i32),
     /// Server left the client: release everything that is held.
     Leave,
+    /// Server -> client: the pointer enters at this height (0 = top, 1 = bottom).
+    Enter(f32),
+    /// Client -> server: the pointer left through the left edge at this height.
+    Return(f32),
     /// Sent every second in both directions, silence means the peer is gone.
     Ping,
 }
@@ -27,6 +31,8 @@ impl Event {
             Event::Wheel(x, y) => (5, x as u32, y as u32),
             Event::Leave => (6, 0, 0),
             Event::Ping => (7, 0, 0),
+            Event::Enter(r) => (8, r.to_bits(), 0),
+            Event::Return(r) => (9, r.to_bits(), 0),
         };
         let mut out = [tag; LEN];
         out[1..5].copy_from_slice(&a.to_be_bytes());
@@ -46,6 +52,8 @@ impl Event {
             5 => Event::Wheel(a as i32, b as i32),
             6 => Event::Leave,
             7 => Event::Ping,
+            8 => Event::Enter(f32::from_bits(a)),
+            9 => Event::Return(f32::from_bits(a)),
             _ => return None,
         })
     }
@@ -65,6 +73,8 @@ mod tests {
             Event::Wheel(-120, 120),
             Event::Leave,
             Event::Ping,
+            Event::Enter(0.25),
+            Event::Return(1.0),
         ] {
             assert_eq!(Event::decode(e.encode()), Some(e));
         }

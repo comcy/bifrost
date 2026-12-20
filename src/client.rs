@@ -57,7 +57,12 @@ pub async fn run(id: &tls::Identity, peer: &str, addr: &str) -> Result {
     let result: Result = async {
         loop {
             tokio::select! {
-                message = rx.recv() => injector.apply(message.ok_or("reader stopped")??)?,
+                message = rx.recv() => {
+                    if let Some(reply) = injector.apply(message.ok_or("reader stopped")??)? {
+                        writer.write_all(&reply.encode()).await?;
+                        writer.flush().await?;
+                    }
+                }
                 done = injector.pump() => done?,
                 _ = ping.tick() => {
                     writer.write_all(&Event::Ping.encode()).await?;

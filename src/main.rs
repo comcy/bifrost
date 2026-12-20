@@ -3,6 +3,7 @@
 mod client;
 mod inject;
 mod protocol;
+mod screen;
 mod server;
 mod tls;
 
