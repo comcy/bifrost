@@ -19,6 +19,8 @@ use crate::{
 
 /// The server pings every second. Silence for this long means it is gone.
 const SILENCE: Duration = Duration::from_secs(3);
+/// Until the first message the server may still wait for its own permission dialog.
+const STARTUP: Duration = Duration::from_secs(120);
 
 pub async fn run(id: &tls::Identity, peer: &str, addr: &str) -> Result {
     let tcp = TcpStream::connect(addr).await?;
@@ -36,12 +38,14 @@ pub async fn run(id: &tls::Identity, peer: &str, addr: &str) -> Result {
     let (tx, mut rx) = mpsc::channel(256);
     tokio::spawn(async move {
         let mut message = [0; protocol::LEN];
+        let mut limit = STARTUP;
         loop {
-            let result = match timeout(SILENCE, reader.read_exact(&mut message)).await {
+            let result = match timeout(limit, reader.read_exact(&mut message)).await {
                 Err(_) => Err("server went silent".into()),
                 Ok(Err(e)) => Err(e.to_string()),
                 Ok(Ok(_)) => Event::decode(message).ok_or_else(|| "unknown message".to_string()),
             };
+            limit = SILENCE;
             let failed = result.is_err();
             if tx.send(result).await.is_err() || failed {
                 break;

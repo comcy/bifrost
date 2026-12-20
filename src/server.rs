@@ -26,6 +26,8 @@ use crate::{
 const KEY_RELEASE: u32 = 70;
 /// Clients ping every second. Silence for this long means the client is gone.
 const SILENCE: Duration = Duration::from_secs(3);
+/// Until its first ping the client may still wait for its own permission dialog.
+const STARTUP: Duration = Duration::from_secs(120);
 // ponytail: safety net while the hotkey is new, raise or drop once it has proven itself.
 const MAX_CAPTURE: Duration = Duration::from_secs(30);
 
@@ -91,6 +93,7 @@ async fn forward(stream: impl AsyncRead + AsyncWrite) -> Result {
     let mut deadline: Option<Instant> = None;
     let (mut activation, mut cursor) = (None, None);
     let mut last_heard = Instant::now();
+    let mut limit = STARTUP;
     let mut ping = interval(Duration::from_secs(1));
     let mut buf = [0u8; protocol::LEN];
     loop {
@@ -132,10 +135,11 @@ async fn forward(stream: impl AsyncRead + AsyncWrite) -> Result {
                     break;
                 }
                 last_heard = Instant::now();
+                limit = SILENCE;
                 false
             }
             _ = ping.tick() => {
-                if last_heard.elapsed() > SILENCE {
+                if last_heard.elapsed() > limit {
                     return Err("client went silent".into());
                 }
                 send(&mut to_client, Event::Ping).await?;
